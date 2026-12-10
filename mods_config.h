@@ -102,7 +102,7 @@
 #       define MODS_HAS_FB_SET_SUSPEND 1
 #endif
 
-#if KERNEL_VERSION(5, 4, 184) <= MODS_KERNEL_VERSION && \
+#if KERNEL_VERSION(5, 10, 0) <= MODS_KERNEL_VERSION && \
 	defined(CONFIG_HAVE_ARM_SMCCC) && \
 	defined(CONFIG_ARM64)
 #       define MODS_HAS_ARM_SMCCC 1

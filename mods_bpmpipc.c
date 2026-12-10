@@ -59,6 +59,7 @@ static void bpmp_ivc_notify(struct tegra_ivc *ivc, void *data)
 	__raw_writel(1, bpmp_ipc_ch->db_base);
 }
 
+#if KERNEL_VERSION(5, 0, 0) <= MODS_KERNEL_VERSION
 static int bpmp_ipc_send(struct mods_client *client,
 			 struct tegra_ivc *ivc,
 			 const void *data,
@@ -173,6 +174,7 @@ static int bpmp_transfer(struct mods_client *client,
 
 	return err;
 }
+#endif
 
 static int mrq_uphy_lane_eom_scan(struct mods_client *client,
 				  u32  brick,
@@ -180,6 +182,7 @@ static int mrq_uphy_lane_eom_scan(struct mods_client *client,
 				  u32  pcie_gen5,
 				  u32  *data)
 {
+#if KERNEL_VERSION(5, 0, 0) <= MODS_KERNEL_VERSION
 	int err;
 	struct mods_mrq_uphy_request req = {
 		.cmd = cpu_to_le32(MODS_CMD_UPHY_LANE_EOM_SCAN)
@@ -212,6 +215,9 @@ static int mrq_uphy_lane_eom_scan(struct mods_client *client,
 
 	*data = resp.eom_status.data;
 	return err;
+#else
+	return -EINVAL;
+#endif
 }
 
 static int bpmp_ioremap(struct mods_client *client,

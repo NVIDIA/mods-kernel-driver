@@ -8,7 +8,7 @@
 
 /* Driver version */
 #define MODS_DRIVER_VERSION_MAJOR 4
-#define MODS_DRIVER_VERSION_MINOR 37
+#define MODS_DRIVER_VERSION_MINOR 38
 #define MODS_DRIVER_VERSION ((MODS_DRIVER_VERSION_MAJOR << 8) | \
 			     ((MODS_DRIVER_VERSION_MINOR / 10) << 4) | \
 			     (MODS_DRIVER_VERSION_MINOR % 10))
@@ -106,6 +106,22 @@ struct MODS_ALLOC_PAGES_2 {
 
 	/* OUT */
 	__u64                 memory_handle;
+};
+
+/* Used by MODS_ESC_REGISTER_USER_MEMORY ioctl.
+ *
+ * Pins an existing page-aligned userspace virtual address range and returns
+ * a memory handle which can be used with the normal physical-address and DMA
+ * mapping ioctls.  MODS_ESC_FREE_PAGES releases the handle and unpins the
+ * pages.
+ */
+struct MODS_REGISTER_USER_MEMORY {
+	/* IN */
+	__u64 virtual_address;
+	__u64 num_bytes;
+
+	/* OUT */
+	__u64 memory_handle;
 };
 
 /* Special value for numa_node member above to indicate that memory can be
@@ -2316,5 +2332,6 @@ struct MODS_SET_QUAL_MODE {
 #define MODS_ESC_DMABUF_ACQUIRE_PCI_RESET_GUARD MODSIO(W, 156, MODS_DMABUF_PCI_RESET_GUARD)
 #define MODS_ESC_DMABUF_RELEASE_PCI_RESET_GUARD MODSIO(W, 157, MODS_DMABUF_PCI_RESET_GUARD)
 #define MODS_ESC_DMABUF_ACQUIRE_RELEASE_GUARD MODSIO(W, 158, MODS_DMABUF_ACQUIRE_RELEASE_GUARD)
+#define MODS_ESC_REGISTER_USER_MEMORY MODSIO(WR, 159, MODS_REGISTER_USER_MEMORY)
 
 #endif /* _UAPI_MODS_H_  */

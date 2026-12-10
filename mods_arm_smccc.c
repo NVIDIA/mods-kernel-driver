@@ -13,15 +13,28 @@
 			   ARM_SMCCC_OWNER_STANDARD,    \
 			   (func))
 
+#define SMC_RMI_VERSION                 SMC_RMI_CALL(0x0150)
+
+/* RMI ABI 1.x */
 #define SMC_RMI_GRANULE_DELEGATE        SMC_RMI_CALL(0x0151)
 #define SMC_RMI_GRANULE_UNDELEGATE      SMC_RMI_CALL(0x0152)
+
+/* RMI ABI 2.x */
+#define SMC_RMI_GRANULE_RANGE_DELEGATE   SMC_RMI_CALL(0x01F1)
+#define SMC_RMI_GRANULE_RANGE_UNDELEGATE SMC_RMI_CALL(0x01F2)
 
 #define SMC_RMI_QDEV_DESTROY            SMC_RMI_CALL(0x02CE)
 #define SMC_RMI_QDEV_CREATE             SMC_RMI_CALL(0x02CF)
 
+#define RMI_ABI_VERSION(major, minor)   ((unsigned long)(((major) << 16) | (minor)))
+#define RMI_GRANULE_SIZE                0x1000UL
+
 #define RMI_QDEV_FLAGS_LINK_IDE         (1 << 0)
 #define RMI_QDEV_FLAGS_C2C              (1 << 1)
 #define RMI_QDEV_FLAGS_SEL_IDE          (1 << 2)
+
+static DEFINE_MUTEX(rmi_abi_lock);
+static atomic_t rmi_abi_major;
 
 struct rmi_qdev_params {
 	union {
@@ -36,11 +49,36 @@ struct rmi_qdev_params {
 	};
 };
 
+static bool rmi_use_abi_v2(void)
+{
+	int major = atomic_read_acquire(&rmi_abi_major);
+
+	if (unlikely(!major)) {
+		mutex_lock(&rmi_abi_lock);
+		major = atomic_read(&rmi_abi_major);
+		if (!major) {
+			struct arm_smccc_res res;
+
+			arm_smccc_1_1_invoke(SMC_RMI_VERSION, RMI_ABI_VERSION(2, 0), &res);
+			major = res.a0 ? 1 : 2;
+			atomic_set_release(&rmi_abi_major, major);
+		}
+		mutex_unlock(&rmi_abi_lock);
+	}
+
+	return major == 2;
+}
+
 static unsigned long rmi_granule_delegate(unsigned long phys)
 {
 	struct arm_smccc_res res;
 
-	arm_smccc_1_1_invoke(SMC_RMI_GRANULE_DELEGATE, phys, &res);
+	if (rmi_use_abi_v2()) {
+		arm_smccc_1_1_invoke(SMC_RMI_GRANULE_RANGE_DELEGATE,
+				     phys, phys + RMI_GRANULE_SIZE, &res);
+	} else {
+		arm_smccc_1_1_invoke(SMC_RMI_GRANULE_DELEGATE, phys, &res);
+	}
 	return res.a0;
 }
 
@@ -48,7 +86,12 @@ static unsigned long rmi_granule_undelegate(unsigned long phys)
 {
 	struct arm_smccc_res res;
 
-	arm_smccc_1_1_invoke(SMC_RMI_GRANULE_UNDELEGATE, phys, &res);
+	if (rmi_use_abi_v2()) {
+		arm_smccc_1_1_invoke(SMC_RMI_GRANULE_RANGE_UNDELEGATE,
+				     phys, phys + RMI_GRANULE_SIZE, &res);
+	} else {
+		arm_smccc_1_1_invoke(SMC_RMI_GRANULE_UNDELEGATE, phys, &res);
+	}
 	return res.a0;
 }
 

@@ -133,6 +133,7 @@ struct MODS_DMA_MAP {
 					* was mapped to is not a PCI device.
 					*/
 	struct device     *dev;        /* device these mappings are for */
+	bool               large_alloc; /* allocated with vmalloc */
 	struct scatterlist sg[];       /* each entry corresponds to phys chunk
 					* in sg array in MODS_MEM_INFO at the
 					* same index
@@ -176,6 +177,7 @@ struct MODS_MEM_INFO {
 	u8  large_aux      : 1;         /* true/false */
 	u8  device_ro      : 1;         /* true/false */
 	u8  shared         : 1;         /* true/false */
+	u8  user_pinned    : 1;         /* true if pages were pinned from userspace */
 
 	struct pci_dev     *dev;        /* (optional) pci_dev this allocation is for. */
 	unsigned long      *wc_bitmap;  /* marks which chunks use WC/UC */
@@ -208,6 +210,7 @@ struct SYS_MAP_MEMORY {
 	unsigned long       virtual_addr;
 	unsigned long       mapping_offs;   /* mapped offset from the beginning of the allocation */
 	unsigned long       mapping_length; /* how many bytes were mapped */
+	bool                cached;
 };
 
 struct mods_smmu_dev {
@@ -426,6 +429,8 @@ int esc_mods_device_alloc_pages_2(struct mods_client               *client,
 				  struct MODS_DEVICE_ALLOC_PAGES_2 *p);
 int esc_mods_alloc_pages_2(struct mods_client        *client,
 			   struct MODS_ALLOC_PAGES_2 *p);
+int esc_mods_register_user_memory(struct mods_client               *client,
+				  struct MODS_REGISTER_USER_MEMORY *p);
 int esc_mods_free_pages(struct mods_client     *client,
 			struct MODS_FREE_PAGES *p);
 int esc_mods_set_cache_attr(struct mods_client         *client,

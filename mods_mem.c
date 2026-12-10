@@ -5,6 +5,7 @@
 
 #include <linux/bitmap.h>
 #include <linux/bitops.h>
+#include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
 #include <linux/sched.h>
@@ -74,6 +75,28 @@ static u64 client_bit(struct mods_client *client)
 	if (client->client_id == 0 || client->client_id > MODS_MAX_CLIENTS)
 		return 0;
 	return client->client_id - 1;
+}
+
+static void *alloc_mem_metadata(size_t size)
+{
+	void *p_metadata;
+
+	if (likely(size < MODS_LARGE_AUX_ALLOC_SIZE))
+		return kzalloc(size, GFP_KERNEL | __GFP_NORETRY);
+
+	p_metadata = vmalloc(size);
+	if (likely(p_metadata))
+		memset(p_metadata, 0, size);
+
+	return p_metadata;
+}
+
+static void free_mem_metadata(void *p_metadata, bool large_aux)
+{
+	if (unlikely(large_aux))
+		vfree(p_metadata);
+	else
+		kfree(p_metadata);
 }
 
 /****************************
@@ -268,7 +291,7 @@ static void dma_unmap_and_free(struct mods_client   *client,
 
 	list_del(&p_del_map->list);
 
-	kfree(p_del_map);
+	free_mem_metadata(p_del_map, p_del_map->large_alloc);
 	atomic_dec(&client->num_allocs);
 }
 
@@ -339,7 +362,7 @@ static int create_dma_map(struct mods_client   *client,
 	alloc_size = sizeof(struct MODS_DMA_MAP) +
 		     num_chunks * sizeof(struct scatterlist);
 
-	p_dma_map = kzalloc(alloc_size, GFP_KERNEL | __GFP_NORETRY);
+	p_dma_map = alloc_mem_metadata(alloc_size);
 
 	if (unlikely(!p_dma_map)) {
 		cl_error("failed to allocate device map data\n");
@@ -347,6 +370,7 @@ static int create_dma_map(struct mods_client   *client,
 	}
 	atomic_inc(&client->num_allocs);
 
+	p_dma_map->large_alloc = alloc_size >= MODS_LARGE_AUX_ALLOC_SIZE;
 #ifdef CONFIG_PCI
 	p_dma_map->pcidev = pcidev ? pci_dev_get(pcidev) : NULL;
 #endif
@@ -364,7 +388,7 @@ static int create_dma_map(struct mods_client   *client,
 
 	if (unlikely(err)) {
 		pci_dev_put(pcidev);
-		kfree(p_dma_map);
+		free_mem_metadata(p_dma_map, p_dma_map->large_alloc);
 		atomic_dec(&client->num_allocs);
 	} else {
 		list_add(&p_dma_map->list, &p_mem_info->dma_map_list);
@@ -412,7 +436,7 @@ static int dma_map_to_default_dev(struct mods_client   *client,
 #ifdef CONFIG_ARM64
 static void clear_contiguous_cache(struct mods_client *client,
 				   u64                 virt_start,
-				   u32                 size);
+				   u64                 size);
 
 static int setup_cache_attr_per_page(struct mods_client   *client,
 				     struct MODS_MEM_INFO *p_mem_info,
@@ -542,10 +566,7 @@ static struct MODS_DMA_MAP *find_dma_map(struct MODS_MEM_INFO  *p_mem_info,
 static void free_mem_info(struct mods_client   *client,
 			  struct MODS_MEM_INFO *p_mem_info)
 {
-	if (unlikely(p_mem_info->large_aux))
-		vfree(p_mem_info);
-	else
-		kfree(p_mem_info);
+	free_mem_metadata(p_mem_info, p_mem_info->large_aux);
 
 	atomic_dec(&client->num_allocs);
 }
@@ -768,7 +789,15 @@ static void release_chunks(struct mods_client   *client,
 		order = get_order(sg->length);
 		WARN_ON((PAGE_SIZE << order) != sg->length);
 
-		if (p_mem_info->dma_pages) {
+		if (p_mem_info->user_pinned) {
+			WARN_ON(order != 0);
+			set_page_dirty_lock(sg_page(sg));
+#if KERNEL_VERSION(5, 6, 0) <= MODS_KERNEL_VERSION
+			unpin_user_page(sg_page(sg));
+#else
+			put_page(sg_page(sg));
+#endif
+		} else if (p_mem_info->dma_pages) {
 #ifdef MODS_HAS_DMA_ALLOC_PAGES
 			WARN_ON(!sg_dma_address(sg));
 			WARN_ON(!p_mem_info->dev);
@@ -1447,13 +1476,7 @@ static struct MODS_MEM_INFO *alloc_mem_info(struct mods_client *client,
 
 	*alloc_size = calc_size;
 
-	if (likely(calc_size < MODS_LARGE_AUX_ALLOC_SIZE))
-		p_mem_info = kzalloc(calc_size, GFP_KERNEL | __GFP_NORETRY);
-	else {
-		p_mem_info = vmalloc(calc_size);
-		if (likely(p_mem_info))
-			memset(p_mem_info, 0, calc_size);
-	}
+	p_mem_info = alloc_mem_metadata(calc_size);
 
 	if (likely(p_mem_info)) {
 		atomic_inc(&client->num_allocs);
@@ -1509,6 +1532,214 @@ static struct MODS_MEM_INFO *optimize_chunks(struct mods_client   *client,
 /************************
  * ESCAPE CALL FUNCTONS *
  ************************/
+
+static void mods_mmap_read_lock(struct mm_struct *mm)
+{
+#if KERNEL_VERSION(5, 8, 0) <= MODS_KERNEL_VERSION
+	mmap_read_lock(mm);
+#else
+	down_read(&mm->mmap_sem);
+#endif
+}
+
+static void mods_mmap_read_unlock(struct mm_struct *mm)
+{
+#if KERNEL_VERSION(5, 8, 0) <= MODS_KERNEL_VERSION
+	mmap_read_unlock(mm);
+#else
+	up_read(&mm->mmap_sem);
+#endif
+}
+
+#define MODS_MAX_PIN_PAGES_PER_ITERATION (PAGE_SIZE / sizeof(struct page *))
+
+static long pin_user_memory_pages_batch(unsigned long start,
+					unsigned long num_pages,
+					struct page **pages)
+{
+#if KERNEL_VERSION(4, 9, 0) <= MODS_KERNEL_VERSION
+	unsigned int gup_flags = FOLL_WRITE;
+
+#if KERNEL_VERSION(5, 2, 0) <= MODS_KERNEL_VERSION
+	gup_flags |= FOLL_LONGTERM;
+#endif
+#endif
+
+#if KERNEL_VERSION(6, 5, 0) <= MODS_KERNEL_VERSION
+	return pin_user_pages(start, num_pages, gup_flags, pages);
+#elif KERNEL_VERSION(5, 6, 0) <= MODS_KERNEL_VERSION
+	return pin_user_pages(start, num_pages, gup_flags, pages, NULL);
+#elif KERNEL_VERSION(4, 9, 0) <= MODS_KERNEL_VERSION
+	return get_user_pages(start, num_pages, gup_flags, pages, NULL);
+#elif KERNEL_VERSION(4, 6, 0) <= MODS_KERNEL_VERSION
+	return get_user_pages(start, num_pages, 1, 0, pages, NULL);
+#else
+	return get_user_pages(current, current->mm, start, num_pages,
+			      1, 0, pages, NULL);
+#endif
+}
+
+static int pin_user_memory_pages(unsigned long start,
+				 unsigned long num_pages,
+				 struct page **pages,
+				 unsigned long *num_pinned)
+{
+	unsigned long total_pinned = 0;
+	int           err          = 0;
+
+	mods_mmap_read_lock(current->mm);
+
+	while (num_pages > 0) {
+		unsigned long batch_pages = min(num_pages, MODS_MAX_PIN_PAGES_PER_ITERATION);
+		long pinned;
+
+		pinned = pin_user_memory_pages_batch(start, batch_pages, pages);
+		if (pinned < 0) {
+			err = (int)pinned;
+			break;
+		}
+		if (pinned == 0) {
+			err = -EFAULT;
+			break;
+		}
+
+		total_pinned += pinned;
+		if ((unsigned long)pinned != batch_pages) {
+			err = -EFAULT;
+			break;
+		}
+
+		start += batch_pages << PAGE_SHIFT;
+		pages += batch_pages;
+		num_pages -= batch_pages;
+	}
+
+	mods_mmap_read_unlock(current->mm);
+
+	*num_pinned = total_pinned;
+	return err;
+}
+
+static void unpin_user_memory_pages(struct page **pages, unsigned long num_pages)
+{
+	while (num_pages > 0) {
+		struct page *page = pages[--num_pages];
+
+#if KERNEL_VERSION(5, 6, 0) <= MODS_KERNEL_VERSION
+		unpin_user_page(page);
+#else
+		put_page(page);
+#endif
+	}
+}
+
+int esc_mods_register_user_memory(struct mods_client               *client,
+				  struct MODS_REGISTER_USER_MEMORY *p)
+{
+	struct MODS_MEM_INFO *p_mem_info = NULL;
+	struct page         **pages      = NULL;
+	unsigned long         start;
+	u64                   num_pages_64;
+	u32                   num_pages;
+	u32                   i;
+	unsigned long         pinned = 0;
+	size_t                alloc_size;
+	int                   err = -EINVAL;
+	bool                  pages_installed = false;
+
+	LOG_ENT();
+
+	p->memory_handle = 0;
+
+	if (unlikely(!p->num_bytes ||
+		     (p->virtual_address & (PAGE_SIZE - 1)) ||
+		     (p->num_bytes & (PAGE_SIZE - 1)))) {
+		cl_error("user memory address and size must be page aligned and nonzero\n");
+		goto failed;
+	}
+
+	start = (unsigned long)p->virtual_address;
+	if (unlikely((u64)start != p->virtual_address ||
+		     p->num_bytes > (u64)ULONG_MAX - start)) {
+		cl_error("user memory range overflows the virtual address space\n");
+		goto failed;
+	}
+
+	num_pages_64 = p->num_bytes >> PAGE_SHIFT;
+	if (unlikely(num_pages_64 > INT_MAX)) {
+		cl_error("user memory range has too many pages\n");
+		goto failed;
+	}
+	num_pages = (u32)num_pages_64;
+
+	p_mem_info = alloc_mem_info(client,
+				    num_pages,
+				    MODS_ALLOC_CACHED,
+				    &alloc_size);
+	if (unlikely(!p_mem_info)) {
+		err = -ENOMEM;
+		goto failed;
+	}
+
+	init_mem_info(p_mem_info, num_pages, MODS_ALLOC_CACHED, alloc_size);
+	p_mem_info->num_pages   = num_pages;
+	p_mem_info->numa_node   = NUMA_NO_NODE;
+	p_mem_info->no_free_opt = true;
+	p_mem_info->user_pinned = true;
+
+	pages = vmalloc((size_t)num_pages * sizeof(*pages));
+	if (unlikely(!pages)) {
+		err = -ENOMEM;
+		goto failed;
+	}
+	atomic_inc(&client->num_allocs);
+
+	err = pin_user_memory_pages(start, num_pages, pages, &pinned);
+	if (unlikely(err)) {
+		if (pinned > 0)
+			unpin_user_memory_pages(pages, pinned);
+		cl_error("failed to pin user memory: pinned %lu of %u pages, error %d\n",
+			 pinned, num_pages, err);
+		goto failed;
+	}
+
+	for (i = 0; i < num_pages; ++i)
+		sg_set_page(&p_mem_info->alloc_sg[i], pages[i], PAGE_SIZE, 0);
+
+	atomic_add(num_pages, &client->num_pages);
+	pages_installed = true;
+
+	err = register_alloc(client, p_mem_info);
+	if (unlikely(err))
+		goto failed;
+
+	p->memory_handle = (u64)(size_t)p_mem_info;
+
+	cl_debug(DEBUG_MEM_DETAILED,
+		 "registered user memory %p: VA 0x%llx, %u pages\n",
+		 p_mem_info,
+		 (unsigned long long)p->virtual_address,
+		 num_pages);
+
+	vfree(pages);
+	atomic_dec(&client->num_allocs);
+	LOG_EXT();
+	return 0;
+
+failed:
+	if (pages) {
+		vfree(pages);
+		atomic_dec(&client->num_allocs);
+	}
+	if (p_mem_info) {
+		if (pages_installed)
+			release_chunks(client, p_mem_info);
+		free_mem_info(client, p_mem_info);
+	}
+
+	LOG_EXT();
+	return err;
+}
 
 int esc_mods_alloc_pages_2(struct mods_client        *client,
 			   struct MODS_ALLOC_PAGES_2 *p)
@@ -1902,6 +2133,11 @@ int esc_mods_set_cache_attr(struct mods_client         *client,
 		goto failed;
 	}
 
+	if (unlikely(p_mem_info->user_pinned)) {
+		cl_error("cache type cannot be changed for user-pinned memory\n");
+		goto failed;
+	}
+
 	/* It's OK to keep the same cache type */
 	if (p_mem_info->cache_type == p->flags) {
 		err = 0;
@@ -2000,6 +2236,12 @@ int esc_mods_merge_pages(struct mods_client      *client,
 			goto failed;
 		}
 
+		if (unlikely(p_mem_info->user_pinned)) {
+			cl_error("handle 0: user-pinned memory cannot be merged\n");
+			err = -EINVAL;
+			goto failed;
+		}
+
 		WARN_ON(p_mem_info->num_pages == 0);
 		if (unlikely(!list_empty(&p_mem_info->dma_map_list) ||
 			     sg_dma_address(p_mem_info->sg))) {
@@ -2024,6 +2266,11 @@ int esc_mods_merge_pages(struct mods_client      *client,
 					 i, p);
 				err = -EINVAL;
 				goto failed;
+			}
+
+			if (unlikely(p_other->user_pinned)) {
+				err_msg = "user-pinned memory cannot be merged";
+				break;
 			}
 
 			for (j = 0; j < i; j++) {
@@ -2861,7 +3108,8 @@ int esc_mods_reserve_allocation(struct mods_client             *client,
 		goto failed;
 	}
 
-	if (unlikely(p_mem_info->dma_pages || p_mem_info->decrypted_mmap)) {
+	if (unlikely(p_mem_info->dma_pages || p_mem_info->decrypted_mmap ||
+		     p_mem_info->user_pinned)) {
 		cl_error("handle %p is incompatible with reservations\n", p_mem_info);
 		goto failed;
 	}
@@ -2918,7 +3166,8 @@ int esc_mods_share_allocation(struct mods_client             *client,
 	}
 	WARN_ON(p_mem_info->shared);
 
-	if (unlikely(p_mem_info->dma_pages || p_mem_info->decrypted_mmap)) {
+	if (unlikely(p_mem_info->dma_pages || p_mem_info->decrypted_mmap ||
+		     p_mem_info->user_pinned)) {
 		cl_error("handle %p is incompatible with reservations\n", p_mem_info);
 		goto failed;
 	}
@@ -3133,7 +3382,7 @@ failed:
 #ifdef CONFIG_ARM64
 static void clear_contiguous_cache(struct mods_client *client,
 				   u64                 virt_start,
-				   u32                 size)
+				   u64                 size)
 {
 	u64 end = virt_start + size;
 	u64 cur;
@@ -3168,7 +3417,7 @@ static void clear_contiguous_cache(struct mods_client *client,
 	asm volatile("dsb sy" : : : "memory");
 
 	cl_debug(DEBUG_MEM_DETAILED,
-		 "flush cache virt 0x%llx size 0x%x\n",
+		 "flush cache virt 0x%llx size 0x%llx\n",
 		 virt_start, size);
 }
 
@@ -3222,7 +3471,8 @@ int esc_mods_flush_cpu_cache_range(struct mods_client                *client,
 		if (flush_start >= flush_end)
 			continue;
 
-		clear_contiguous_cache(client, flush_start, flush_end - flush_start);
+		if (p_map_mem->cached)
+			clear_contiguous_cache(client, flush_start, flush_end - flush_start);
 		err = OK;
 	}
 

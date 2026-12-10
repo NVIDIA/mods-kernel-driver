@@ -774,11 +774,7 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("NVIDIA diagnostic driver");
 
 #if defined(CONFIG_DMA_SHARED_BUFFER) && defined(MODULE_IMPORT_NS)
-#if KERNEL_VERSION(6, 13, 0) <= MODS_KERNEL_VERSION
-MODULE_IMPORT_NS("DMA_BUF");
-#else
-MODULE_IMPORT_NS(DMA_BUF);
-#endif
+MODULE_INFO(import_ns, "DMA_BUF");
 #endif
 
 #define STRING_VALUE(x) #x
@@ -867,7 +863,8 @@ static int register_mapping(struct mods_client    *client,
 			    struct SYS_MAP_MEMORY *p_map_mem,
 			    unsigned long          virtual_address,
 			    unsigned long          mapping_offs,
-			    unsigned long          mapping_length)
+			    unsigned long          mapping_length,
+			    bool                   cached)
 {
 	LOG_ENT();
 
@@ -876,6 +873,7 @@ static int register_mapping(struct mods_client    *client,
 	p_map_mem->mapping_offs   = mapping_offs;
 	p_map_mem->mapping_length = mapping_length;
 	p_map_mem->p_mem_info     = p_mem_info;
+	p_map_mem->cached         = cached;
 
 	list_add(&p_map_mem->list, &client->mem_map_list);
 
@@ -914,11 +912,14 @@ static pgprot_t get_prot(struct mods_client *client,
 static int get_prot_for_range(struct mods_client *client,
 			      phys_addr_t         phys_addr,
 			      unsigned long       size,
-			      pgprot_t           *prot)
+			      pgprot_t           *prot,
+			      bool               *cached)
 {
 	const phys_addr_t req_end     = phys_addr + size;
 	const phys_addr_t range_begin = client->mem_type.phys_addr;
 	const phys_addr_t range_end   = range_begin + client->mem_type.size;
+
+	*cached = true;
 
 	if (unlikely(req_end < phys_addr || range_end < range_begin)) {
 		cl_error("mmap range overflow\n");
@@ -930,7 +931,8 @@ static int get_prot_for_range(struct mods_client *client,
 
 		/* Check if requested range is completely inside */
 		if (likely(phys_addr >= range_begin && req_end <= range_end)) {
-			*prot = get_prot(client, client->mem_type.type, *prot);
+			*prot   = get_prot(client, client->mem_type.type, *prot);
+			*cached = client->mem_type.type == MODS_ALLOC_CACHED;
 			return 0;
 		}
 
@@ -1452,7 +1454,8 @@ static int map_system_mem(struct mods_client    *client,
 			 vma->vm_private_data,
 			 vma->vm_start,
 			 skip_size,
-			 vma_size);
+			 vma_size,
+			 p_mem_info->cache_type == MODS_ALLOC_CACHED);
 
 	return OK;
 }
@@ -1464,6 +1467,7 @@ static int map_device_mem(struct mods_client    *client,
 	const phys_addr_t   req_pa   = (phys_addr_t)vma->vm_pgoff << PAGE_SHIFT;
 	const unsigned long vma_size = vma->vm_end - vma->vm_start;
 	pgprot_t            prot     = vma->vm_page_prot;
+	bool                cached   = true;
 	int                 err;
 
 	cl_debug(DEBUG_MEM,
@@ -1473,7 +1477,7 @@ static int map_device_mem(struct mods_client    *client,
 		 vma_size,
 		 get_prot_str_for_range(client, req_pa, vma_size));
 
-	err = get_prot_for_range(client, req_pa, vma_size, &prot);
+	err = get_prot_for_range(client, req_pa, vma_size, &prot, &cached);
 	if (unlikely(err))
 		return err;
 
@@ -1492,7 +1496,8 @@ static int map_device_mem(struct mods_client    *client,
 			 vma->vm_private_data,
 			 vma->vm_start,
 			 0,
-			 vma_size);
+			 vma_size,
+			 cached);
 
 	return OK;
 }
@@ -1506,6 +1511,11 @@ static int map_internal(struct mods_client    *client,
 
 	if (unlikely((vma_size & ~PAGE_MASK) != 0)) {
 		cl_error("requested mapping is not page-aligned\n");
+		return -EINVAL;
+	}
+
+	if (unlikely(p_mem_info && p_mem_info->user_pinned)) {
+		cl_error("user-pinned memory cannot be mapped through /dev/mods\n");
 		return -EINVAL;
 	}
 
@@ -2464,6 +2474,12 @@ static long mods_krnl_ioctl(struct file  *fp,
 		MODS_IOCTL(MODS_ESC_ALLOC_PAGES_2,
 			   esc_mods_alloc_pages_2,
 			   MODS_ALLOC_PAGES_2);
+		break;
+
+	case MODS_ESC_REGISTER_USER_MEMORY:
+		MODS_IOCTL(MODS_ESC_REGISTER_USER_MEMORY,
+			   esc_mods_register_user_memory,
+			   MODS_REGISTER_USER_MEMORY);
 		break;
 
 	case MODS_ESC_FREE_PAGES:
